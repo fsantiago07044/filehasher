@@ -109,7 +109,7 @@ Compare with any SHA-256 utility. A match means the published bytes came from th
 #### Caveats
 
 - **Match the SDK first.** Patch-level SDK drift is the single biggest source of size and byte differences; even one patch apart will diverge by tens or hundreds of KB after compression. The SDK version the CI used to produce a given release is recorded in that pipeline's `build` job log. The runtime packs are pinned in the csproj rather than left to the SDK's default, so an SDK that matches `global.json` and a clean `obj/` are together enough to reproduce the build.
-- **Applies only to releases built after the CI adopted deterministic flags.** Binaries from tags cut before `.gitlab-ci.yml` started passing `-p:Deterministic=true -p:ContinuousIntegrationBuild=true` (initial release `v0.1.1` predates the change) cannot be reproduced byte-for-byte regardless of the local flags used.
+- **Applies only to releases built after the CI adopted deterministic flags.** Binaries from tags cut before the pipeline started passing `-p:Deterministic=true -p:ContinuousIntegrationBuild=true` (initial release `v0.1.1` predates the change) cannot be reproduced byte-for-byte regardless of the local flags used.
 - **The signature itself can't be reproduced** without access to the same code-signing certificate and HSM token. Verification of the signature, separate from binary reproduction, is done with standard tools like `signtool verify` or `osslsigncode verify` against the signed release `.exe`.
 
 ---

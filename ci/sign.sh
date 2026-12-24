@@ -2,10 +2,10 @@
 #
 # ci/sign.sh — runs in the `sign` stage on the Linux signer runner.
 #
-# Inputs (from .gitlab-ci.yml + the build stage's dotenv report):
+# Inputs (from the workflow and the build job's outputs):
 #   PUBLISH_DIR     - relative path to the dotnet publish output
 #   SIGNED_DIR      - destination for kept-forever signed deliverables
-#   VERSION         - e.g. 0.1.2 (from build.env)
+#   VERSION         - e.g. 0.1.2 (output of the build job)
 #   OSSLSIGNCODE    - path to osslsigncode
 #   SIGNING_BASE_PATH    - dir holding chain.pem
 #   PKCS11_ENGINE   - PKCS#11 engine .so
@@ -13,7 +13,7 @@
 #   TIMESTAMP_URL   - RFC3161 timestamp URL
 #   SIGN_NAME       - publisher name (-n)
 #   SIGN_URL        - publisher URL (-i)
-#   HSM_PIN         - HSM token PIN (masked CI/CD variable)
+#   HSM_PIN         - HSM token PIN (Actions secret)
 #   CI_COMMIT_TAG       - present on tag pipelines
 #   CI_COMMIT_SHORT_SHA - always present
 #

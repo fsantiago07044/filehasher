@@ -9,7 +9,7 @@
     Version is a THIRD place to bump. docs/cli-design.md decision 8 ties the
     CLI to the app's tag and version, so this must move with the <Version> in
     FileHasherApp.csproj and FileHasher.Core.csproj. A Directory.Build.props
-    would remove the duplication, but the tag check in .gitlab-ci.yml greps
+    would remove the duplication, but the tag check in ci/build.ps1 greps
     <Version> out of FileHasherApp.csproj as text, so that is a release-path
     change to make deliberately, not as a side effect of adding this project.
   -->

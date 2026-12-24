@@ -54,7 +54,7 @@ entry is one coherent snapshot of a release rather than a mix of refs.
 1. Regenerate the screenshots that changed and commit them (step 0 of the
    runbook). Keep the filenames stable unless the set itself is changing, so the
    diff in their repo is URLs only.
-2. Tag and release as normal. Wait for GitLab's push mirror to carry the tag to
+2. Tag and release as normal. Wait for Gitea's push mirror to carry the tag to
    GitHub; the URLs resolve only once the tag exists there.
 3. **Verify every URL returns 200 before opening the PR.** A 404 in their
    database is worse than a stale screenshot:

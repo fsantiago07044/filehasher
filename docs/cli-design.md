@@ -40,7 +40,7 @@ Taken on 2026-10-25, reopening one of the above:
 | # | Question | Decision |
 | --- | --- | --- |
 | 13 (revised) | Follow directory symlinks? | **Keep current GUI behaviour: follow them.** Supersedes the earlier off-by-default answer |
-| 18 | Linux app repo | **`filehasher-linux`**, product name **FileHasher** as on macOS, MIT, GitLab origin mirrored to GitHub, **both private until the initial public release** |
+| 18 | Linux app repo | **`filehasher-linux`**, product name **FileHasher** as on macOS, MIT, Gitea origin mirrored to GitHub, **both private until the initial public release** |
 | 19 | Linux test environments | Ubuntu and Fedora VMs on the Mac host under **VMware Fusion Pro** |
 
 Decision 13's reversal means Core's enumeration does not change and the desktop

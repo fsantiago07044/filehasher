@@ -9,10 +9,10 @@
 # same PIN hygiene, same sidecar format, same $SIGNED_DIR persistence and
 # FileHasher-latest.* symlink handling.
 #
-# Inputs (from .gitlab-ci.yml + the build stage's dotenv report + the
+# Inputs (from the workflow and the build job's outputs + the
 # package-msi stage's artifact):
 #   msi-out/<basename>-unsigned.msi   (CI artifact from package-msi)
-#   VERSION         - e.g. 0.3.0 (from build.env)
+#   VERSION         - e.g. 0.3.0 (output of the build job)
 #   SIGNED_DIR      - destination for kept-forever signed deliverables
 #   OSSLSIGNCODE    - path to osslsigncode
 #   SIGNING_BASE_PATH - dir holding chain.pem
@@ -21,7 +21,7 @@
 #   TIMESTAMP_URL   - RFC3161 timestamp URL
 #   SIGN_NAME       - publisher name (-n)
 #   SIGN_URL        - publisher URL (-i)
-#   HSM_PIN         - HSM token PIN (masked CI/CD variable)
+#   HSM_PIN         - HSM token PIN (Actions secret)
 #   CI_COMMIT_TAG       - present on tag pipelines
 #   CI_COMMIT_SHORT_SHA - always present
 #

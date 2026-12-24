@@ -211,7 +211,7 @@ repo are immutable).
    ```
 
    The push key is the Bitwarden item **`CHOCO_API_KEY`** (same value as the
-   GitLab Protected CI/CD variable of that name). Note there is also a
+   Gitea Actions secret of that name). Note there is also a
    `community.chocolatey.org` item, which is the website login, not the push
    key. A 409 means that version is already published and approved.
 
@@ -257,7 +257,7 @@ Chocolatey's fix for a reviewer's request is to push the **same version again**,
 never a new one. Two things make that awkward here, both now handled:
 
 - `chocolatey-push` runs only on a `vX.Y.Z` tag, and retrying the job replays the
-  **tag's** `.gitlab-ci.yml`, not whatever is on `main`. So a fix landed on main
+  **tag's** workflow and scripts, not whatever is on `main`. So a fix landed on main
   does not reach a retry of an existing release's job. Until the next tag, the
   re-push is the manual workflow above.
 - The job used to skip whenever the version was already on the repository, which

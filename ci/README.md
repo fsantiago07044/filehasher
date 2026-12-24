@@ -1,25 +1,27 @@
 # CI/CD setup notes
 
-The build, sign, and release pipeline (`.gitlab-ci.yml` at the repo root) runs across two
-GitLab Runners on the local LAN.
+The build, sign, and release pipeline (`.gitea/workflows/release.yml`) is a Gitea Actions
+workflow that runs across two runners on the local LAN. It replaced the GitLab pipeline in
+December 2026. The PowerShell steps live in `ci/*.ps1` and the Linux steps in `ci/*.sh`, so
+the workflow file only wires them together.
 
-| Runner tag       | Host                          | Stages it runs                              |
+| Runner label     | Host                          | Jobs it runs                                |
 |------------------|-------------------------------|---------------------------------------------|
-| `windows`        | Windows Server 2025 VM        | `audit`, `build`, `test`, `package-msi`, `winget` |
-| `linux-signer`   | Ubuntu 24.04 host (HSM token) | `sign`, `sign-msi`, `release`, `mirror`     |
+| `windows`        | Windows Server 2025 VM        | `audit`, `build`, `test`, `package-msi`, `winget-update`, `chocolatey-push` |
+| `linux-signer`   | Ubuntu 24.04 host (HSM token) | `sign`, `sign-msi`, `release`, `wasabi-upload`, `mirror-github`, `scoop-dispatch` |
 
 Both runners pull from `https://internal-host/`, so neither host needs inbound
-connectivity. Outbound HTTPS to the GitLab server is the only network requirement; the
+connectivity. Outbound HTTPS to the Gitea server is the only network requirement; the
 Linux signer additionally needs outbound access to the timestamp authority
 (`timestamp.digicert.com`) and to whatever upstream the HSM driver may contact.
 
 ## Pipeline triggers
 
-| Trigger                                  | What runs                                          | `latest` symlinks | GitLab Release | GitHub Release |
+| Trigger                                  | What runs                                          | `latest` symlinks | Gitea Release  | GitHub Release |
 |------------------------------------------|----------------------------------------------------|-------------------|----------------|----------------|
 | Push a tag matching `vMAJOR.MINOR.PATCH`  | `audit → build → test → sign → package-msi → sign-msi → release → wasabi → mirror → scoop → winget → chocolatey` | updated           | created        | created (mirrored) |
-| Push any other tag (e.g. `v0.5.0-beta.1`) | **nothing: no pipeline is created at all**          | unchanged         | not created    | not created    |
-| "Run pipeline" web button                 | `audit → build → test → sign → package-msi → sign-msi` | unchanged         | not created    | not created    |
+| Push any other tag (e.g. `v0.5.0-beta.1`) | **nothing: no run is created at all**          | unchanged         | not created    | not created    |
+| "Run workflow" web button                 | `audit → build → test → sign → package-msi → sign-msi` | unchanged         | not created    | not created    |
 
 Manual web-button runs produce output suffixed with `-build.<short_sha>` so they cannot
 overwrite an official release artifact.
@@ -27,7 +29,7 @@ overwrite an official release artifact.
 ### Beta builds and pre-release versions
 
 **Pre-release tags deliberately create no pipeline.** Only `vMAJOR.MINOR.PATCH` matches
-the `workflow:` rule, so tagging `v0.5.0-beta.1` does nothing on its own, by design:
+the workflow's tag filter, so tagging `v0.5.0-beta.1` does nothing on its own, by design:
 betas are built and tested by hand, and only a proper release tag publishes anything.
 
 To build one, set `<Version>` in `FileHasherApp/FileHasherApp.csproj` to the pre-release
@@ -52,17 +54,17 @@ validates the tag against the csproj, so the bump has to land before the tag.
 
 The `audit` stage runs `dotnet list package --vulnerable --include-transitive` against the
 solution to surface NuGet dependencies with known CVEs (queried from the GitHub Advisory
-Database at restore time). It is marked `allow_failure: true` — findings show as a yellow
-warning on the pipeline summary, never blocking a release on their own. The intent is
+Database at restore time). It is marked `continue-on-error`, so findings never
+block a release on their own. The intent is
 visibility, not gating; reviewing those warnings is a manual step on the maintainer.
 
 The `mirror` stage runs `ci/mirror-to-github.sh` and creates a GitHub Release on the
 configured mirror repo (currently `fsantiago07044/filehasher`, hardcoded in the script)
-with the same six signed assets that the prior `release` stage attached to the GitLab
-Release. The git history and tags are mirrored separately via GitLab's built-in push
-mirror (Settings → Repository → Mirroring repositories). The `mirror` stage is marked
-`allow_failure: true` — if `gh release create` fails for any reason (PAT expired, GitHub
-down, mirror push hasn't propagated the tag yet, etc.) the stage shows a yellow warning
+with the same six signed assets that the `release` job attached to the Gitea
+release. The git history and tags are mirrored separately by Gitea's push mirror
+(Settings → Repository → Mirror Settings). The `mirror-github` job is marked
+`continue-on-error`: if `gh release create` fails for any reason (PAT expired, GitHub
+down, mirror push hasn't propagated the tag yet, etc.) the job shows as failed
 but the overall release is still considered successful. Retry the mirror job to upload
 to GitHub after fixing the underlying issue; the script is idempotent (uses `gh release
 view` + `gh release upload --clobber` on retry).
@@ -70,8 +72,7 @@ view` + `gh release upload --clobber` on retry).
 To explicitly silence an advisory after reviewing it and judging it not to apply, add its
 GitHub Advisory URL to **two** places:
 
-1. The `$suppressedAdvisories` array at the top of the audit job's script in
-   `.gitlab-ci.yml` — filters the finding out of the CI's pass/fail decision so the
+1. The `$suppressedAdvisories` array at the top of `ci/audit.ps1` — filters the finding out of the CI's pass/fail decision so the
    yellow warning stops appearing on the pipeline.
 2. A `<NuGetAuditSuppress Include="…" />` element in the relevant project's `.csproj`
    — silences the matching `NU1903`/`NU1904` warning during local `dotnet restore`
@@ -90,8 +91,9 @@ The runner runs jobs as a logged-in interactive user, **not** as a Windows servi
 Windows services run in Session 0 with no access to the interactive desktop, which
 breaks the FlaUI UI tests — they drive a real WinForms window via UI Automation and
 need a real desktop to render on. The supported pattern is: auto-login a dedicated
-user, then auto-start `gitlab-runner.exe run` from that user's Startup folder. Do
-**not** run `gitlab-runner install`.
+user, then auto-start `gitea-runner.exe daemon` from that user's Startup folder.
+The user is still called `gitlab-runner`, from before the move to Gitea; renaming a
+Windows account does not move its profile, so it was left alone.
 
 Prerequisite: the host is Windows Server 2025 with the Desktop Experience role
 (Server Core does not work — UI Automation against WinForms is not reliable there).
@@ -135,7 +137,7 @@ dotnet tool install --global wix --version "5.*"
 The version is pinned to major 5 deliberately: WiX v6 and later require a
 per-host acceptance of the Open Source Maintenance Fee (OSMF) EULA before the
 tool will run, which is exactly the kind of silent CI dependency we don't
-want. `.gitlab-ci.yml` invokes the tool by its absolute path
+want. The workflow invokes the tool by its absolute path
 (`C:\Users\gitlab-runner\.dotnet\tools\wix.exe`) so PATH staleness in the
 runner session can't bite.
 
@@ -182,13 +184,13 @@ Start-Process "$env:TEMP\vc_redist.x64.exe" -ArgumentList '/install','/quiet','/
 ```
 
 The `winget-update` job also self-heals a missing `WinGetUtil.dll` by
-downloading it into the job workspace (see `.gitlab-ci.yml`), but the VC++
+downloading it into the job workspace (see `ci/winget-update.ps1`), but the VC++
 runtime needs the Administrator install above; the runner user cannot
 install it mid-job.
 
 To update it later, re-run the download. The job references the tool via its
-`WINGETCREATE` variable in `.gitlab-ci.yml`; also see the `WINGET_PAT`
-variable under "GitLab project settings".
+`WINGETCREATE` variable in the workflow; also see the `WINGET_PAT`
+secret under "Gitea repository secrets".
 
 #### 1d. Install the Chocolatey CLI (community-repository push)
 
@@ -214,19 +216,16 @@ that are not on the runner:
    The account that first publishes `filehasher` owns the package id; a push
    with any other account's key returns
    `403 The specified API key does not provide the authority to push packages`.
-2. **The `CHOCO_API_KEY` CI/CD variable** (Settings → CI/CD → Variables),
+2. **The `CHOCO_API_KEY` Actions secret** (Settings → Actions → Secrets),
    whose value is kept in the Bitwarden item of the same name,
    `CHOCO_API_KEY`. The separate `community.chocolatey.org` item is the
    website login, not the push key.
-   marked Masked + Hidden + Protected like `HSM_PIN`, so it is only injected
-   into pipelines on the protected `v*` tag glob. The job checks for it first
-   and fails fast with a pointer to this section if it is missing; since the
-   job is `allow_failure: true`, releases keep working (yellow-flagged) until
-   the account exists.
+   The job checks for it first and fails fast with a pointer to this section if
+   it is missing; since the job is `continue-on-error`, releases keep working.
 
 The key is passed to `choco push` on the command line, which is acceptable on
-this private single-user runner and is masked in job logs by the variable's
-Masked flag. Do not run the job with `-dv`.
+this private single-user runner and is masked in job logs because it is a
+secret. Do not run the job with `-dv`.
 
 The submission and moderation workflow, and the manual fallback, are in
 [`../chocolatey/README.md`](../chocolatey/README.md).
@@ -253,8 +252,8 @@ What exists in the Wasabi account (personal, not the Activu one):
   is already published. Deliberately **no `DeleteObject`** and no bucket-policy
   rights: a leaked CI token can add a release, not remove or alter one.
 - Its access key is in the `WASABI_ACCESS_KEY_ID` and
-  `WASABI_SECRET_ACCESS_KEY` CI/CD variables, and a copy is in Bitwarden as
-  *"wasabi filehasher-ci release upload key"*. GitLab hidden variables cannot
+  `WASABI_SECRET_ACCESS_KEY` Actions secrets, and a copy is in Bitwarden as
+  *"wasabi filehasher-ci release upload key"*. Actions secrets cannot
   be read back, so the Bitwarden copy is the only retrievable one.
 
 Key layout is `filehasher/windows/<version>/<filename>`, giving the immutable
@@ -285,9 +284,9 @@ The larger half is that **GitHub disables a scheduled workflow after 60 days of
 repository inactivity**, which a long gap between releases can trigger, and the
 only symptom is Scoop users quietly left on a stale version. The job checks the
 workflow is still `active` and fails if it is not, so the problem surfaces in a
-yellow-flagged pipeline at release time rather than months later. It also
+failed job at release time rather than months later. It also
 re-checks that the GitHub Release exists, since `mirror-github` is
-`allow_failure` and Excavator can only see what the mirror published.
+`continue-on-error` and Excavator can only see what the mirror published.
 
 The one-time prerequisite is `SCOOP_DISPATCH_PAT`. Create it at
 <https://github.com/settings/personal-access-tokens/new> with:
@@ -296,8 +295,8 @@ The one-time prerequisite is `SCOOP_DISPATCH_PAT`. Create it at
 - **Permissions**: Actions, Read and write. Nothing else.
 
 Fine-grained PATs expire, so note the expiry: when it lapses the job starts
-yellow-flagging with a 401, which is annoying but not silent. A copy lives in
-Bitwarden as *"scoop gh pat"*; the GitLab variable is Hidden and cannot be read
+failing with a 401, which is annoying but not silent. A copy lives in
+Bitwarden as *"scoop gh pat"*; the Actions secret cannot be read
 back.
 
 Verified when it was set up: the token returns 403 on permission-gated
@@ -316,7 +315,7 @@ New-LocalUser -Name "gitlab-runner" `
               -Password $password `
               -PasswordNeverExpires `
               -UserMayNotChangePassword `
-              -FullName "GitLab Runner"
+              -FullName "CI Runner"
 Add-LocalGroupMember -Group "Users" -Member "gitlab-runner"
 ```
 
@@ -367,100 +366,67 @@ New-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalizatio
 Set-ExecutionPolicy -Scope LocalMachine -ExecutionPolicy RemoteSigned -Force
 ```
 
-#### 6. Install GitLab Runner
+#### 6. Install and register the Gitea runner
+
+Download the binary from <https://gitea.com/gitea/runner/releases> and check it against the
+published `.sha256`. The `wingetcreate` tool from step 1c stays in `C:\GitLab-Runner\tools`.
 
 ```powershell
-New-Item -ItemType Directory -Path "C:\GitLab-Runner" -Force | Out-Null
-Invoke-WebRequest `
-  -Uri    "https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-windows-amd64.exe" `
-  -OutFile "C:\GitLab-Runner\gitlab-runner.exe"
-# Let the runner user write its config.toml, build dirs, and NuGet cache.
-icacls "C:\GitLab-Runner" /grant "gitlab-runner:(OI)(CI)M" /T
+New-Item -ItemType Directory -Force C:\Gitea-Runner, C:\Gitea-Runner\work, C:\Gitea-Runner\cache | Out-Null
+# Only administrators and the runner user may read the registration file.
+icacls C:\Gitea-Runner /inheritance:r /grant:r 'Administrators:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' "$env:COMPUTERNAME\gitlab-runner:(OI)(CI)M"
+Invoke-WebRequest https://gitea.com/gitea/runner/releases/download/v6.2.1/gitea-runner-6.2.1-windows-amd64.exe -OutFile C:\Gitea-Runner\gitea-runner.exe
+@"
+runner:
+  file: C:\Gitea-Runner\.runner
+  capacity: 1
+  labels:
+    - "windows:host"
+host:
+  workdir_parent: C:\Gitea-Runner\work
+cache:
+  dir: C:\Gitea-Runner\cache
+"@ | Set-Content -Encoding ascii C:\Gitea-Runner\config.yaml
 ```
 
-#### 7. Create a runner in the GitLab UI and capture its token
-
-In the GitLab project: **Settings → CI/CD → Runners → New project runner**. Set:
-
-- Operating systems: Windows
-- Tags: `windows` (and check "Run untagged jobs" off)
-- Description: `Windows build runner (Server 2025 + Desktop Experience)`
-
-Click **Create runner**. GitLab shows a runner authentication token starting with
-`glrt-…` — copy it; you will not be able to see it again.
-
-#### 8. Register the runner
+Get a registration token from the **repository's** Settings → Actions → Runners → Create new
+runner. Register at repository level, not account level: see "Security notes".
 
 ```powershell
-cd C:\GitLab-Runner
-.\gitlab-runner.exe register `
-  --non-interactive `
-  --url         "https://internal-host/" `
-  --token       "glrt-paste-the-token-from-step-7" `
-  --executor    "shell" `
-  --shell       "powershell" `
-  --description "Windows build runner (Server 2025 + Desktop Experience)"
+C:\Gitea-Runner\gitea-runner.exe -c C:\Gitea-Runner\config.yaml register --no-interactive `
+  --instance https://internal-host --token <token> --name "Windows build runner"
 ```
 
-This writes `C:\GitLab-Runner\config.toml`. Do **not** run `gitlab-runner install`
-— installing as a service runs jobs in Session 0 without desktop access.
+The runner downloads its own Node.js for the JavaScript actions, so none is installed.
 
-#### 9. Auto-start the runner at login
-
-Drop a Startup-folder shortcut so the runner launches when `gitlab-runner` auto-logs
-in. Run as Admin:
+#### 7. Auto-start the runner at login
 
 ```powershell
-$startupDir = "C:\Users\gitlab-runner\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-$shortcut   = Join-Path $startupDir "gitlab-runner.lnk"
-$wsh        = New-Object -ComObject WScript.Shell
-$lnk        = $wsh.CreateShortcut($shortcut)
-$lnk.TargetPath       = "C:\GitLab-Runner\gitlab-runner.exe"
-$lnk.Arguments        = "run"
-$lnk.WorkingDirectory = "C:\GitLab-Runner"
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut(
+  "C:\Users\gitlab-runner\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\gitea-runner.lnk")
+$lnk.TargetPath       = "C:\Gitea-Runner\gitea-runner.exe"
+$lnk.Arguments        = "-c C:\Gitea-Runner\config.yaml daemon"
+$lnk.WorkingDirectory = "C:\Gitea-Runner"
 $lnk.WindowStyle      = 7   # minimized
 $lnk.Save()
 ```
 
-#### 10. Reboot and verify
+#### 8. Reboot and verify
 
-```powershell
-Restart-Computer
-```
-
-After the reboot the machine should auto-log in as `gitlab-runner`, and a minimized
-`gitlab-runner.exe` window should appear in the taskbar within ~30 seconds. The
-runner row in **Settings → CI/CD → Runners** in the GitLab UI should turn green.
-
-To smoke-test the job side, trigger a pipeline manually: **Build → Pipelines →
-Run pipeline** on `main`. The `test` job should pick up on the `windows` runner and
-exercise the FlaUI tests against a real WinForms window. If the FlaUI tests time
-out waiting for windows or controls:
-
-- RDP into the host and confirm the desktop is unlocked and showing the
-  `gitlab-runner` session — not a lock screen.
-- From a `gitlab-runner` PowerShell window, confirm `dotnet --version` returns 8.x
-  and that `C:\GitLab-Runner\gitlab-runner.exe verify` reports the runner online.
+After a reboot the machine should log in as `gitlab-runner` by itself, and the runner should
+show as idle under Settings → Actions → Runners. Then start a manual run (see "Manual / ad-hoc
+re-build"). If the FlaUI tests time out waiting for windows or controls, confirm the desktop is
+unlocked and showing the `gitlab-runner` session, not a lock screen.
 
 ### Linux signer runner (Ubuntu 24.04 host)
 
 All commands below are run as root.
 
 ```sh
-# 1. Install gitlab-runner from the official Omnibus repo.
-curl -L "https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh" | bash
-apt-get install -y gitlab-runner
+# 1. Install supporting tools used by the ci/*.sh scripts.
+apt-get install -y zip curl coreutils jq
 
-# 2. Install supporting tools used by ci/sign.sh and ci/release.sh.
-apt-get install -y zip curl coreutils
-
-# 3. Install release-cli (single static binary).
-curl -L --output /usr/local/bin/release-cli \
-  "https://gitlab.com/api/v4/projects/gitlab-org%2Frelease-cli/packages/generic/release-cli/latest/release-cli-linux-amd64"
-chmod +x /usr/local/bin/release-cli
-release-cli --version
-
-# 4. Install osslsigncode ≥ 2.2 (2.2 reimplemented MSI signing natively; older
+# 2. Install osslsigncode ≥ 2.2 (2.2 reimplemented MSI signing natively; older
 #    builds need libgsf and print "libgsf is not available, msi support is
 #    disabled" when ci/sign-msi.sh feeds them an MSI). The distro package is
 #    fine — /usr/local/bin/osslsigncode is a symlink to it so the pipeline's
@@ -469,7 +435,7 @@ release-cli --version
 apt-get install -y osslsigncode
 ln -sfn /usr/bin/osslsigncode /usr/local/bin/osslsigncode
 
-# 4b. Fix the PKCS#11 engine. Stock noble libengine-pkcs11-openssl (libp11
+# 2b. Fix the PKCS#11 engine. Stock noble libengine-pkcs11-openssl (libp11
 #     0.4.12) + OpenSSL 3.0.13 SEGFAULTS osslsigncode during HSM signing
 #     (Ubuntu bug 2119094 / Debian bug 1074764). Build current libp11 from
 #     source — its `make install` overwrites the system engine at
@@ -480,63 +446,64 @@ apt-get install -y build-essential autoconf automake libtool pkg-config libssl-d
 git clone https://github.com/OpenSC/libp11 && (cd libp11 && ./bootstrap && ./configure && make && make install)
 apt-mark hold libengine-pkcs11-openssl
 
-# 4c. Confirm the signing stack is in place.
+# 2c. Confirm the signing stack is in place.
 test -x /usr/local/bin/osslsigncode
 test -f /usr/lib/x86_64-linux-gnu/engines-3/pkcs11.so
 test -f /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so
 test -f /root/signing-directory/signing-dir/chain.pem
 
-# 5. Create the kept-forever deliverable directory (root-owned).
+# 3. Create the kept-forever deliverable directory (root-owned).
 install -d -m 0755 /src/filehasher/signed-builds
 
-# 6. Create a runner in the GitLab UI and register it.
-#    In the project: Settings → CI/CD → Runners → New project runner.
-#    OS: Linux. Tags: linux-signer. Run untagged: off. Click "Create runner".
-#    GitLab will show a runner authentication token starting with `glrt-…` —
-#    copy it; it is shown only once.
-gitlab-runner register \
-  --non-interactive \
-  --url         "https://internal-host/" \
-  --token       "glrt-paste-the-token-from-the-ui" \
-  --executor    "shell" \
-  --description "Ubuntu signing runner (HSM)"
+# 4. Install the Gitea runner (check it against the published .sha256) and register it at
+#    repository level: Settings → Actions → Runners → Create new runner.
+curl -Lo /usr/local/bin/gitea-runner \
+  https://gitea.com/gitea/runner/releases/download/v6.2.1/gitea-runner-6.2.1-linux-amd64
+chmod 0755 /usr/local/bin/gitea-runner
+install -d -m 0700 /etc/gitea-runner /var/lib/gitea-runner
+cat > /etc/gitea-runner/config.yaml <<'YAML'
+runner:
+  file: /etc/gitea-runner/.runner
+  capacity: 1
+  labels:
+    - "linux-signer:host"
+host:
+  workdir_parent: /var/lib/gitea-runner/work
+cache:
+  dir: /var/lib/gitea-runner/cache
+YAML
+gitea-runner -c /etc/gitea-runner/config.yaml register --no-interactive \
+  --instance https://internal-host --token <token> --name "Ubuntu signing runner (HSM)"
 
-# 7. Switch the gitlab-runner service to run as root so it can access the HSM
-#    USB device and read /root/signing-directory/.
-gitlab-runner stop
-gitlab-runner uninstall
-gitlab-runner install --user root
-gitlab-runner start
-systemctl status gitlab-runner
+# 5. Run it as root, so it can use the HSM USB device and read /root/signing-directory/.
+#    HOME matters: the mirror job's gh login is in /root/.config/gh.
+cat > /etc/systemd/system/gitea-runner.service <<'UNIT'
+[Unit]
+Description=Gitea Actions runner (FileHasher HSM signer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+Environment=HOME=/root
+WorkingDirectory=/var/lib/gitea-runner
+ExecStart=/usr/local/bin/gitea-runner -c /etc/gitea-runner/config.yaml daemon
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload && systemctl enable --now gitea-runner
 ```
-
-> **⚠ After every gitlab-runner package upgrade, re-verify step 7.** The
-> 18.11.3 → 19.2.1 upgrade (2026-08-04) regenerated
-> `/etc/systemd/system/gitlab-runner.service` with the default
-> `--user gitlab-runner`, silently reverting step 7 and breaking the next
-> sign job ("Cert chain not found" — the job user could no longer traverse
-> `/root`). Check with:
->
-> ```sh
-> systemctl cat gitlab-runner | grep ExecStart   # must show --user root
-> ```
->
-> If it was reset, re-run step 7 (`uninstall` / `install --user root` /
-> `daemon-reload` / `restart`), then delete the stale builds checkout the
-> wrong-user run left behind — root's git refuses it with
-> "detected dubious ownership":
->
-> ```sh
-> rm -rf /home/gitlab-runner/builds/*/0/root/filehasher
-> ```
 
 ### GitHub release mirroring (one-time)
 
 The `mirror` stage uses the `gh` CLI on the Linux signer host to push each `vX.Y.Z`
 release to the GitHub mirror repo as a GitHub Release with the same six signed assets
-that the prior `release` stage published to GitLab. The GitLab → GitHub git history /
-tag mirror itself is set up via GitLab UI (Settings → Repository → Mirroring repositories)
-and is independent of this stage; the script here only handles the asset-side gap.
+that the `release` job attached to the Gitea release. The git history and tags get to GitHub
+through Gitea's push mirror (Settings → Repository → Mirror Settings), which is independent of
+this job.
 
 ```sh
 # 1. Install gh CLI on the signer host (as root).
@@ -555,7 +522,7 @@ apt install -y gh
 #    Copy the token (starts with github_pat_) — GitHub only shows it once.
 
 # 3. Authenticate gh against github.com as root. The token persists to
-#    /root/.config/gh/hosts.yml, where the gitlab-runner (which also runs as
+#    /root/.config/gh/hosts.yml, where the runner (which also runs as
 #    root) picks it up automatically when the mirror job invokes gh.
 echo "<paste-the-PAT-here>" | gh auth login --with-token
 gh auth status   # verify
@@ -563,45 +530,35 @@ gh auth status   # verify
 
 The mirror target repo is hardcoded as `GITHUB_REPO` near the top of
 `ci/mirror-to-github.sh`; edit there if the mirror moves. PAT rotation: re-run step 3
-with a fresh token when the existing one expires — no GitLab-side config to update.
+with a fresh token when the existing one expires. The push mirror has its own, separate token.
 
-### GitLab project settings
+### Gitea repository secrets
 
-In **Settings → CI/CD → Variables**, add:
+In **Settings → Actions → Secrets**, add:
 
-| Key                 | Value                                                            | Type     | Flags                                            |
-|---------------------|------------------------------------------------------------------|----------|--------------------------------------------------|
-| `HSM_PIN`           | the PKCS#11 token PIN                                            | Variable | **Masked**, **Hidden**, **Protected**            |
-| `SIGNING_BASE_PATH` | absolute path on the signer host to the dir holding `chain.pem`  | Variable | **Masked**, **Hidden**, **Protected**            |
-| `WINGET_PAT`        | classic GitHub PAT (`public_repo` scope) on the `fsantiago07044` account, used by `winget-update` to push the manifest branch to the winget-pkgs fork and open the upstream PR | Variable | **Masked**, **Hidden**, **Protected**            |
-| `CHOCO_API_KEY`     | push key from the community.chocolatey.org account that owns the `filehasher` package id, used by `chocolatey-push` (see section 1d) | Variable | **Masked**, **Hidden**, **Protected**            |
-| `WASABI_ACCESS_KEY_ID` / `WASABI_SECRET_ACCESS_KEY` | credentials for the Wasabi IAM sub-user `filehasher-ci`, used by `wasabi-upload` (see section 1e) | Variable | **Masked**, **Hidden**, **Protected**            |
-| `SCOOP_DISPATCH_PAT` | fine-grained GitHub PAT scoped to `fsantiago07044/scoop-bucket` with Actions read+write only, used by `scoop-dispatch` (see section 1f) | Variable | **Masked**, **Hidden**, **Protected**            |
+| Key                 | Value                                                            |
+|---------------------|------------------------------------------------------------------|
+| `HSM_PIN`           | the PKCS#11 token PIN                                            |
+| `SIGNING_BASE_PATH` | absolute path on the signer host to the dir holding `chain.pem`  |
+| `WINGET_PAT`        | classic GitHub PAT (`public_repo` scope) on the `fsantiago07044` account, used by `winget-update` to push the manifest branch to the winget-pkgs fork and open the upstream PR |
+| `CHOCO_API_KEY`     | push key from the community.chocolatey.org account that owns the `filehasher` package id, used by `chocolatey-push` (see section 1d) |
+| `WASABI_ACCESS_KEY_ID` / `WASABI_SECRET_ACCESS_KEY` | credentials for the Wasabi IAM sub-user `filehasher-ci`, used by `wasabi-upload` (see section 1e) |
+| `SCOOP_DISPATCH_PAT` | fine-grained GitHub PAT scoped to `fsantiago07044/scoop-bucket` with Actions read+write only, used by `scoop-dispatch` (see section 1f) |
 
 `WINGET_PAT` is deliberately a separate token from the mirror-stage PAT (which
 is a fine-grained token scoped to Contents on the mirror repo and lives in the
 signer's `gh` config): the winget token needs the classic `public_repo` scope
 because fine-grained tokens cannot open pull requests against repositories
-they don't own (`microsoft/winget-pkgs`). Rotate it in the GitLab variable
+they don't own (`microsoft/winget-pkgs`). Rotate it in the Actions secret
 when it expires; nothing on the runners stores it.
 
-In **Settings → Repository → Protected tags**, add a wildcard `v*` so these variables
-are only injected into pipelines triggered by those tags.
+`SIGNING_BASE_PATH` is a secret (rather than hardcoded in the workflow) so the internal disk
+layout of the signer host doesn't appear in the public-mirror copy of this repo.
 
-`SIGNING_BASE_PATH` is held in CI/CD variables (rather than hardcoded in
-`.gitlab-ci.yml`) so the internal disk layout of the signer host doesn't appear in the
-public-mirror copy of this repo. All of them carry all three privacy flags:
-
-- **Masked** — redacts the value from job log output so a runaway echo or stack
-  trace cannot leak it into the pipeline logs.
-- **Hidden** — prevents the value from being viewable in the GitLab UI after
-  creation, even by project maintainers. The value can be replaced but not read
-  back; this protects against shoulder-surfing and stops the value from being
-  exposed if a maintainer account is later compromised.
-- **Protected** — restricts injection to pipelines running on protected refs
-  (the `v*` tag glob, plus `main`). A pipeline triggered from an unprotected
-  branch never sees the variable, and `ci/sign.sh`'s `require` check fails
-  fast in that case with a clear message.
+Secrets are masked in job logs and cannot be read back once saved, so keep a copy of each in
+Bitwarden. Unlike GitLab's Protected variables, they are **not** limited to protected refs: any
+workflow pushed to this repository can use them. Write access to this repository is therefore
+the control that matters.
 
 ## Releasing a new version
 
@@ -645,8 +602,7 @@ public-mirror copy of this repo. All of them carry all three privacy flags:
    - `/src/filehasher/signed-builds/FileHasher-X.Y.Z.{exe,exe.sha256,zip,zip.sha256,msi,msi.sha256}`
      exist on the Ubuntu host.
    - `FileHasher-latest.*` symlinks point at the new files.
-   - A GitLab Release for `vX.Y.Z` exists with the six assets attached as Generic
-     Package links.
+   - A Gitea release for `vX.Y.Z` exists with the six files attached.
 7. Before (or right after) tagging, glance at the `fsantiago07044/winget-pkgs`
    fork on GitHub and click **Sync fork** if it is behind upstream.
    `wingetcreate` attempts the sync itself, but on a fork that has drifted for
@@ -656,11 +612,11 @@ public-mirror copy of this repo. All of them carry all three privacy flags:
 8. Once `mirror-github` finishes, the `winget-update` job automatically opens
    the version's PR against `microsoft/winget-pkgs` (the job log prints the PR
    URL). Watch it for `Needs-Author-Feedback` labels; version updates usually
-   merge within hours. If the job yellow-flags, the generated manifests are
+   merge within hours. If the job fails, the generated manifests are
    attached as job artifacts and the manual fallback workflow is in
    [`../winget/README.md`](../winget/README.md).
 9. The `scoop-dispatch` job also runs off `mirror-github`, nudging the bucket's
-   Excavator workflow to pick the release up immediately. If it yellow-flags
+   Excavator workflow to pick the release up immediately. If it fails
    saying the workflow is not active, GitHub disabled it for inactivity:
    re-enable it in the bucket's Actions tab and retry the job.
 10. The `chocolatey-push` job runs off `mirror-github` too. It re-downloads the
@@ -669,7 +625,7 @@ public-mirror copy of this repo. All of them carry all three privacy flags:
    `https://community.chocolatey.org/packages/filehasher/X.Y.Z`: automated
    validation starts about 30 minutes after the push, and a moderator reviews
    it after that. A reviewer's required change is fixed by pushing the **same**
-   version again, not a new one. If the job yellow-flags, the packed nupkg is a
+   version again, not a new one. If the job fails, the packed nupkg is a
    job artifact and the manual fallback is in
    [`../chocolatey/README.md`](../chocolatey/README.md).
 10b. **Review the Store listing and hand Fabian the finished copy, unasked.**
@@ -705,18 +661,10 @@ fix the csproj or recreate the tag at the right commit and push again.
 
 ## Manual / ad-hoc re-build
 
-Use **Build → Pipelines → Run pipeline** in the GitLab UI. The output will be named
-`FileHasher-X.Y.Z-build.<short_sha>.*` so it never overwrites release artifacts.
-`latest` symlinks are unchanged. No GitLab Release is created.
-
-**Run it on `main`, or on another protected ref.** `HSM_PIN`, `SIGNING_BASE_PATH`
-and `WINGET_PAT` are Protected variables, and GitLab injects those only into
-pipelines on protected branches and tags; `main` and the `v*` tag glob are the
-only protected refs on this project. A web pipeline on an ordinary feature branch
-runs audit, build and test normally and then dies nine seconds into `sign` with
-`required variable SIGNING_BASE_PATH is not set`, which looks like a signer-host
-problem and is not one. To smoke-test a branch through the signing stages, merge
-it to `main` first and run the pipeline there.
+In the Gitea UI open **Actions → release → Run workflow** and pick the branch. The output will be
+named `FileHasher-X.Y.Z-build.<short_sha>.*` so it never overwrites release artifacts. `latest`
+symlinks are unchanged and nothing is published. Any branch can be used; signing works on all of
+them.
 
 ## Security notes
 
@@ -728,7 +676,7 @@ it to `main` first and run the pipeline there.
   and to avoid udev-rule wrangling for HSM USB device access. To lock down further
   later: create a dedicated non-root user, move the cert chain to a directory it can
   read, add the user to the group your token's udev rule grants device access to,
-  re-run `gitlab-runner install --user <name>`.
-- The `HSM_PIN` variable is **Protected**, so it is only injected into pipelines on
-  protected refs (the `v*` tag glob). A pipeline triggered from an unprotected branch
-  will not have access to it and the `sign` stage will fail fast.
+  change `User=` in the service unit.
+- **Both runners are registered to this repository only.** The signer runs jobs as root on a host
+  with the code-signing key, so an account-level runner would give that access to anyone who can
+  push a workflow to any other repository on the account.

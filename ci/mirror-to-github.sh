@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# ci/mirror-to-github.sh — runs in the `mirror` stage on the Linux signer runner.
+# ci/mirror-to-github.sh — runs in the `mirror-github` job on the Linux signer runner.
 #
 # Mirrors the v${VERSION} release to GitHub by creating a GitHub Release on
 # the repo configured below with the same six signed assets that the prior
-# `release` stage published to GitLab. The MSI asset here matters beyond
+# `release` job attached to the Gitea release. The MSI asset here matters beyond
 # mirroring: its GitHub download URL is what the winget manifest points at
 # (see winget/README.md), so a failed mirror also blocks the winget update
 # for that version. Uses the gh CLI, which finds its
@@ -12,14 +12,14 @@
 # `echo "<PAT>" | gh auth login --with-token` (see "GitHub release mirroring"
 # in ci/README.md).
 #
-# Inputs (from .gitlab-ci.yml + the build stage's dotenv report):
-#   VERSION              - e.g. 0.2.0 (from build.env)
+# Inputs (from the workflow and the build job's outputs):
+#   VERSION              - e.g. 0.2.0 (output of the build job)
 #   CI_COMMIT_TAG        - e.g. v0.2.0 (mirror runs only on tag pipelines)
 #   SIGNED_DIR           - /src/filehasher/signed-builds
 #
-# This script is marked allow_failure: true in the pipeline, so a transient
-# GitHub outage, an expired PAT, or a not-yet-propagated mirror push surfaces
-# as a yellow warning rather than blocking an otherwise-successful release.
+# This script runs in a continue-on-error job, so a transient
+# GitHub outage, an expired PAT, or a not-yet-propagated mirror push shows up
+# as a failed job without blocking an otherwise-successful release.
 
 set -euo pipefail
 
@@ -35,9 +35,9 @@ require VERSION
 require CI_COMMIT_TAG
 require SIGNED_DIR
 
-# Target GitHub repo for the mirror. The Layer-1 push mirror in GitLab sends
+# Target GitHub repo for the mirror. The push mirror in Gitea sends
 # the git history (commits + tags) here automatically; this script only
-# handles the asset side that GitLab Releases don't propagate themselves.
+# handles the asset side that the push mirror does not carry.
 GITHUB_REPO="fsantiago07044/filehasher"
 
 EXE="FileHasher-${VERSION}.exe"
@@ -60,7 +60,7 @@ if ! gh auth status >/dev/null 2>&1; then
 fi
 
 # Extract release notes from CHANGELOG.md for the matching [VERSION] section.
-# Identical pattern to ci/release.sh's GitLab-Release extraction, with one
+# Identical pattern to ci/release.sh's extraction, with one
 # difference: skip the "## [X.Y.Z]" header line itself, since GitHub renders
 # the release title separately and a duplicate header at the top of the body
 # would just be visual noise.

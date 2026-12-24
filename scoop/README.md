@@ -21,7 +21,7 @@ authoritative copy. The published copy lives in
 ## How updates reach users
 
 winget takes a PR per release and Chocolatey takes a push per release, both
-automated in `.gitlab-ci.yml`. Scoop needs neither, because the manifest
+automated in `.gitea/workflows/release.yml`. Scoop needs neither, because the manifest
 describes how to find its own updates:
 
 - `checkver` points at the GitHub releases, so the bucket can see a new tag.

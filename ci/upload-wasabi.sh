@@ -13,11 +13,11 @@
 # egress policy, which allows monthly egress up to the account's stored volume)
 # comfortable. Do not repoint the other channels here without a reason.
 #
-# Inputs (from .gitlab-ci.yml + the build stage's dotenv report):
+# Inputs (from the workflow and the build job's outputs):
 #   VERSION                   e.g. 0.4.0
 #   SIGNED_DIR                dir holding the six signed deliverables
-#   WASABI_ACCESS_KEY_ID      Protected + Masked CI/CD variable
-#   WASABI_SECRET_ACCESS_KEY  Protected + Masked CI/CD variable
+#   WASABI_ACCESS_KEY_ID      Actions secret
+#   WASABI_SECRET_ACCESS_KEY  Actions secret
 #
 # The credentials belong to the Wasabi IAM sub-user `filehasher-ci`, which can
 # PutObject under filehasher/* and nothing else: no DeleteObject, no bucket

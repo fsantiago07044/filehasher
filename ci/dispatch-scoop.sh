@@ -15,16 +15,16 @@
 # scheduled workflow after 60 days of repository inactivity, which a long gap
 # between releases can trigger. Without this job, the first anyone would learn
 # of it is Scoop users quietly sitting on a stale version. With it, the
-# dispatch fails here and yellow-flags the pipeline at release time.
+# dispatch fails here and shows as a failed job at release time.
 #
 # Note it depends on mirror-github having succeeded: Excavator's whole view of
-# the world is the GitHub Release. That job is allow_failure, so if the mirror
+# the world is the GitHub Release. That job is continue-on-error, so if the mirror
 # failed there is nothing for Excavator to find, and this job's own success
 # would be misleading. It therefore checks the release exists first.
 #
 # Inputs:
-#   VERSION             from the build stage's dotenv report
-#   SCOOP_DISPATCH_PAT  Protected + Masked CI/CD variable. Fine-grained PAT,
+#   VERSION             output of the build job
+#   SCOOP_DISPATCH_PAT  Actions secret. Fine-grained PAT,
 #                       scoped to the scoop-bucket repo, Actions: read+write
 #                       and nothing else (see ci/README.md section 1f).
 

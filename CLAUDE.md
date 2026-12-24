@@ -1,8 +1,8 @@
 # Working on FileHasher (Windows)
 
 Repo layout, conventions, and the traps that have already bitten us once.
-The macOS sibling lives in a separate repo (filehasher-macos, fork-linked on
-GitLab); output formats (sidecars, CSV, logs) are kept compatible between the
+The macOS sibling lives in a separate repo (filehasher-macos, both on
+Gitea); output formats (sidecars, CSV, logs) are kept compatible between the
 two, but scan **defaults** intentionally differ. Both apps now share the same
 scan MODEL: a Subfolders depth (unlimited / this folder only / N levels) rather
 than a recursion boolean, and the same rule for which preferences persist. What
@@ -28,7 +28,7 @@ alter what existing users' scans cover.
   `DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH" dotnet test FileHasher.Cli.Tests/FileHasher.Cli.Tests.csproj`.
 - **`<Version>` now lives in THREE csproj**, not two: the app, Core and the CLI
   move together (`docs/cli-design.md` decision 8). A `Directory.Build.props`
-  would remove the duplication, but `.gitlab-ci.yml` greps `<Version>` out of
+  would remove the duplication, but `ci/build.ps1` greps `<Version>` out of
   `FileHasherApp.csproj` as text for its tag check, so that is a release-path
   change to make deliberately.
 - Core stays **AnyCPU and non-Windows-targeted** on purpose: an AnyCPU library
@@ -152,9 +152,9 @@ AutomationId and test class. Hard-won specifics:
 
 ## CI / release
 
-- `.gitlab-ci.yml` is **tag-driven** (`vX.Y.Z` tags → full
+- `.gitea/workflows/release.yml` is **tag-driven** (`vX.Y.Z` tags → full
   audit/build/test/sign/msi/release/mirror/winget pipeline) plus a manual
-  web-button mode. Branch pushes trigger nothing.
+  "Run workflow" mode. Branch pushes trigger nothing.
 - Release tags are **GPG-signed** (`git tag -s`); see `ci/README.md` for the
   release runbook. The GitHub mirror (fsantiago07044/filehasher) and winget
   (FSPProductions.FileHasher) are downstream of the pipeline; don't hand-edit
