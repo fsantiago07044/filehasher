@@ -1,0 +1,282 @@
+# .gitea/workflows/release.yml
+#
+# Tag-driven build, sign and release pipeline for FileHasher (Gitea Actions).
+#
+# Triggers
+#   - A pushed tag matching vMAJOR.MINOR.PATCH runs everything:
+#       audit, build, test, sign, package-msi, sign-msi, release, wasabi,
+#       mirror-github, then scoop, winget and chocolatey.
+#   - "Run workflow" (workflow_dispatch) stops after sign-msi. Output names get a
+#     -build.<short_sha> suffix, the FileHasher-latest.* links are not touched
+#     and nothing is published.
+#   - Prerelease tags (v0.5.0-beta.1) match nothing on purpose: betas are built
+#     by hand with "Run workflow".
+#
+# Why the exe travels Windows -> Linux -> Windows -> Linux: the MSI must wrap the
+# already-signed exe and then be signed itself. The HSM is on the Linux signer,
+# and WiX only runs on Windows (wixtoolset/issues#7154, closed not-planned).
+#
+# Jobs marked continue-on-error are the ones whose failure must not fail the
+# release itself. The scripts, secrets and runner setup are in ci/README.md.
+
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  PUBLISH_DIR: FileHasherApp/bin/Release/net10.0-windows/win-x64/publish
+  SIGNED_DIR: /src/filehasher/signed-builds
+  CI_COMMIT_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  CI_COMMIT_SHA: ${{ github.sha }}
+  OSSLSIGNCODE: /usr/local/bin/osslsigncode
+  PKCS11_ENGINE: /usr/lib/x86_64-linux-gnu/engines-3/pkcs11.so
+  PKCS11_MODULE: /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so
+  TIMESTAMP_URL: http://timestamp.digicert.com
+  SIGN_NAME: FSP Productions LLC
+  SIGN_URL: https://www.fspproductions.com/software-projects
+
+jobs:
+  audit:
+    runs-on: windows
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - name: Scan NuGet packages for known advisories
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/audit.ps1; exit $LASTEXITCODE
+
+  build:
+    runs-on: windows
+    needs: [audit]
+    if: ${{ !cancelled() }}
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      short_sha: ${{ steps.build.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Publish FileHasher.exe
+        id: build
+        shell: powershell
+        run: |
+          $env:CI_PROJECT_DIR = (Get-Location).Path
+          powershell -NoProfile -ExecutionPolicy Bypass -File ci/build.ps1; exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: publish
+          path: ${{ env.PUBLISH_DIR }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # The FlaUI tests drive the exact published exe that the sign job will sign.
+  test:
+    runs-on: windows
+    needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: publish
+          path: ${{ env.PUBLISH_DIR }}
+      - name: Run the tests
+        shell: powershell
+        run: |
+          $env:FILEHASHER_EXE = Join-Path (Get-Location).Path "$env:PUBLISH_DIR/FileHasher.exe"
+          if (-not (Test-Path $env:FILEHASHER_EXE)) { Write-Error "Published exe not found at $env:FILEHASHER_EXE"; exit 1 }
+          dotnet test FileHasherApp.Tests/FileHasherApp.Tests.csproj -c Release --logger "console;verbosity=normal" --logger "trx;LogFileName=test-results.trx" --results-directory TestResults
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: TestResults
+          retention-days: 7
+
+  sign:
+    runs-on: linux-signer
+    needs: [build, test]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.test.result == 'success' }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      CI_COMMIT_SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: publish
+          path: ${{ env.PUBLISH_DIR }}
+      - name: Sign the exe
+        env:
+          HSM_PIN: ${{ secrets.HSM_PIN }}
+          SIGNING_BASE_PATH: ${{ secrets.SIGNING_BASE_PATH }}
+        run: bash ci/sign.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-exe
+          path: signed-out/FileHasher-*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  package-msi:
+    runs-on: windows
+    needs: [build, sign]
+    if: ${{ !cancelled() && needs.sign.result == 'success' }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      CI_COMMIT_SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+      WIX: C:\Users\gitlab-runner\.dotnet\tools\wix.exe
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-exe
+          path: signed-out
+      - name: Build and validate the MSI
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/package-msi.ps1; exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msi-unsigned
+          path: msi-out
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-msi:
+    runs-on: linux-signer
+    needs: [build, package-msi]
+    if: ${{ !cancelled() && needs.package-msi.result == 'success' }}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      CI_COMMIT_SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: msi-unsigned
+          path: msi-out
+      - name: Sign the MSI
+        env:
+          HSM_PIN: ${{ secrets.HSM_PIN }}
+          SIGNING_BASE_PATH: ${{ secrets.SIGNING_BASE_PATH }}
+        run: bash ci/sign-msi.sh
+
+  # Everything below runs for release tags only.
+
+  # Reads the six signed files from $SIGNED_DIR on the signer, where the sign
+  # jobs left them.
+  release:
+    runs-on: linux-signer
+    needs: [build, sign, sign-msi]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.sign-msi.result == 'success' }}
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create the Gitea release
+        env:
+          RELEASE_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: bash ci/release.sh
+
+  # The Microsoft Store rejects package URLs that redirect, which every GitHub
+  # download does, so the Store reads from Wasabi. ci/upload-wasabi.sh refuses to
+  # overwrite a version that is already up.
+  wasabi-upload:
+    runs-on: linux-signer
+    needs: [build, sign-msi]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.sign-msi.result == 'success' }}
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Upload to Wasabi
+        env:
+          WASABI_ACCESS_KEY_ID: ${{ secrets.WASABI_ACCESS_KEY_ID }}
+          WASABI_SECRET_ACCESS_KEY: ${{ secrets.WASABI_SECRET_ACCESS_KEY }}
+        run: bash ci/upload-wasabi.sh
+
+  # Winget, Chocolatey and Scoop all download from the GitHub release this makes.
+  mirror-github:
+    runs-on: linux-signer
+    needs: [build, release]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.release.result == 'success' }}
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create the GitHub release
+        run: bash ci/mirror-to-github.sh
+
+  # Asks the Scoop bucket's Excavator to run now, and fails if GitHub has
+  # disabled that workflow for inactivity.
+  scoop-dispatch:
+    runs-on: linux-signer
+    needs: [build, mirror-github]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.mirror-github.result == 'success' }}
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Dispatch Excavator
+        env:
+          SCOOP_DISPATCH_PAT: ${{ secrets.SCOOP_DISPATCH_PAT }}
+        run: bash ci/dispatch-scoop.sh
+
+  winget-update:
+    runs-on: windows
+    needs: [build, mirror-github]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.mirror-github.result == 'success' }}
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      WINGETCREATE: C:\GitLab-Runner\tools\wingetcreate.exe
+      PACKAGE_ID: FSPProductions.FileHasher
+    steps:
+      - uses: actions/checkout@v6
+      - name: Submit to winget-pkgs
+        shell: powershell
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/winget-update.ps1; exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winget-manifests
+          path: winget-out
+          retention-days: 30
+
+  chocolatey-push:
+    runs-on: windows
+    needs: [build, mirror-github]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.mirror-github.result == 'success' }}
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      PACKAGE_ID: filehasher
+      CHOCO_SOURCE: https://push.chocolatey.org/
+      GITHUB_REPO: fsantiago07044/filehasher
+    steps:
+      - uses: actions/checkout@v6
+      - name: Push to Chocolatey
+        shell: powershell
+        env:
+          CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ci/chocolatey-push.ps1; exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chocolatey-package
+          path: chocolatey-out
+          retention-days: 30
