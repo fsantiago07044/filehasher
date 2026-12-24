@@ -91,7 +91,7 @@ The runner runs jobs as a logged-in interactive user, **not** as a Windows servi
 Windows services run in Session 0 with no access to the interactive desktop, which
 breaks the FlaUI UI tests — they drive a real WinForms window via UI Automation and
 need a real desktop to render on. The supported pattern is: auto-login a dedicated
-user, then auto-start `gitea-runner.exe daemon` from that user's Startup folder.
+user, then auto-start `gitea-runner.exe daemon` with a logon task for that user.
 The user is still called `gitlab-runner`, from before the move to Gitea; renaming a
 Windows account does not move its profile, so it was left alone.
 
@@ -401,14 +401,26 @@ The runner downloads its own Node.js for the JavaScript actions, so none is inst
 
 #### 7. Auto-start the runner at login
 
+Use a logon task, not a Startup-folder shortcut: the shortcut did not start this runner after
+a reboot. The task runs in the interactive session the FlaUI tests need, and `run.cmd` restarts
+the runner if it exits and logs to `C:\Gitea-Runner\runner.log`.
+
 ```powershell
-$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut(
-  "C:\Users\gitlab-runner\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\gitea-runner.lnk")
-$lnk.TargetPath       = "C:\Gitea-Runner\gitea-runner.exe"
-$lnk.Arguments        = "-c C:\Gitea-Runner\config.yaml daemon"
-$lnk.WorkingDirectory = "C:\Gitea-Runner"
-$lnk.WindowStyle      = 7   # minimized
-$lnk.Save()
+@'
+@echo off
+:loop
+echo [%date% %time%] starting >> C:\Gitea-Runner\runner.log
+C:\Gitea-Runner\gitea-runner.exe -c C:\Gitea-Runner\config.yaml daemon >> C:\Gitea-Runner\runner.log 2>&1
+echo [%date% %time%] exited with %errorlevel%, retrying in 15s >> C:\Gitea-Runner\runner.log
+ping -n 16 127.0.0.1 >nul
+goto loop
+'@ | Set-Content -Encoding ascii C:\Gitea-Runner\run.cmd
+$u = "$env:COMPUTERNAME\gitlab-runner"
+Register-ScheduledTask -TaskName 'Gitea runner' `
+  -Action    (New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c start "gitea-runner" /min C:\Gitea-Runner\run.cmd' -WorkingDirectory 'C:\Gitea-Runner') `
+  -Trigger   (New-ScheduledTaskTrigger -AtLogOn -User $u) `
+  -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) `
+  -Settings  (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -MultipleInstances IgnoreNew)
 ```
 
 #### 8. Reboot and verify
